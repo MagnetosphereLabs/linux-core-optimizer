@@ -27,17 +27,17 @@ LCO also pays attention to **where** a program runs. A core may still have data 
 ### Install
 
 ```bash
-git clone https://github.com/MagnetosphereLabs/linux-core-optimizer ~/lco && sudo python3 ~/lco/linux-core-optimizer-*/linux-core-optimizer install
+git clone https://github.com/MagnetosphereLabs/linux-core-optimizer ~/lco && sudo python3 ~/lco/linux-core-optimizer install
 ```
 
-Git downloads the project into a folder named `lco` in your home directory. If the download succeeds, `sudo` runs the project’s installer with administrator privileges. The `*` matches the release folder inside the download. On a compatible kernel, the installer builds LCO, starts it, and enables it at boot.
+Git downloads the project into a folder named `lco` in your home directory. If the download succeeds, `sudo` runs the project’s installer with administrator privileges. On a compatible kernel, the installer builds LCO, starts it, and enables it at boot.
 
 **Ubuntu and Linux Mint used their standard kernels in testing.** As of November 26, 2026, only certain **Pop!_OS COSMIC** builds have needed an additional kernel build. Those kernels include Linux’s scheduling interface, but list an extra internal argument on functions LCO needs to call. On those systems the installer asks whether to build a compatible copy of the Pop kernel. [How the Pop!_OS compatibility build works](#the-pop-kernel-compatibility-build)
 
 ### Update
 
 ```bash
-git -C ~/lco pull --ff-only && sudo python3 ~/lco/linux-core-optimizer-*/linux-core-optimizer update
+git -C ~/lco pull --ff-only && sudo python3 ~/lco/linux-core-optimizer update
 ```
 
 Git brings the same folder up to date, then LCO installs that copy. The `--ff-only` option makes Git stop if your local history has diverged. Keep `~/lco` for the next update. You can run both commands from any directory.
