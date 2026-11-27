@@ -1,0 +1,1293 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Linux Core Optimizer: topology, verified builds and service lifecycle."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+import kernel_support as kernels
+
+VERSION = '1.4.4'
+BASE = Path('/opt/linux-core-optimizer')
+CACHE = Path('/var/cache/linux-core-optimizer')
+RUN = Path('/run/linux-core-optimizer')
+UNIT = 'linux-core-optimizer.service'
+UNIT_FILE = Path('/etc/systemd/system') / UNIT
+LINK = Path('/usr/local/bin/linux-core-optimizer')
+SOURCE = Path(__file__).resolve().parent
+FILES = ('linux-core-optimizer', 'engine.bpf.c', 'engine.c', 'engine.h', 'policy.h', 'kernel_support.py', 'LICENSE')
+REQUIRED = ('select_cpu', 'enqueue', 'dispatch', 'cgroup_set_bandwidth', 'cgroup_set_idle', 'cpu_online', 'cpu_offline')
+PROTOTYPES = '''extern s32 scx_bpf_task_cpu(const struct task_struct *p) __ksym;
+extern s32 scx_bpf_select_cpu_dfl(struct task_struct *p, s32 prev, u64 flags, bool *idle) __ksym;
+extern const struct cpumask *scx_bpf_get_idle_smtmask(void) __ksym;
+extern const struct cpumask *scx_bpf_get_idle_cpumask(void) __ksym;
+extern void scx_bpf_put_idle_cpumask(const struct cpumask *mask) __ksym;
+extern bool scx_bpf_test_and_clear_cpu_idle(s32 cpu) __ksym;
+extern bool bpf_cpumask_test_cpu(u32 cpu, const struct cpumask *mask) __ksym;
+extern void scx_bpf_dsq_insert(struct task_struct *p, u64 dsq, u64 slice, u64 flags) __ksym;
+extern void scx_bpf_dsq_insert_vtime(struct task_struct *p, u64 dsq, u64 slice, u64 vtime, u64 flags) __ksym;
+extern s32 scx_bpf_create_dsq(u64 dsq, s32 node) __ksym;
+extern s32 scx_bpf_dsq_nr_queued(u64 dsq) __ksym;
+extern void scx_bpf_kick_cpu(s32 cpu, u64 flags) __ksym;
+extern bool scx_bpf_task_set_slice(struct task_struct *p, u64 slice) __ksym;
+extern void scx_bpf_dsq_reenq(u64 dsq, u64 flags) __ksym;
+extern int bpf_iter_scx_dsq_new(struct bpf_iter_scx_dsq *it, u64 dsq, u64 flags) __ksym;
+extern struct task_struct *bpf_iter_scx_dsq_next(struct bpf_iter_scx_dsq *it) __ksym;
+extern void bpf_iter_scx_dsq_destroy(struct bpf_iter_scx_dsq *it) __ksym;
+extern bool scx_bpf_dsq_move(struct bpf_iter_scx_dsq *it, struct task_struct *p, u64 dsq, u64 flags) __ksym;
+extern bool scx_bpf_dsq_move_vtime(struct bpf_iter_scx_dsq *it, struct task_struct *p, u64 dsq, u64 flags) __ksym;
+extern void scx_bpf_dsq_move_set_slice(struct bpf_iter_scx_dsq *it, u64 slice) __ksym;
+extern void scx_bpf_dsq_move_set_vtime(struct bpf_iter_scx_dsq *it, u64 vtime) __ksym;
+extern void scx_bpf_error_bstr(char *fmt, unsigned long long *args, u32 size) __ksym;'''
+
+class Problem(RuntimeError):
+    pass
+
+class SchedulerProbeError(Problem):
+    """A live BPF object could not be inspected, possibly during detach."""
+    pass
+
+class BTFRepairNeeded(Problem):
+    pass
+
+class KernelUpgradeNeeded(Problem):
+    pass
+
+def read(path, default=None):
+    try: return Path(path).read_text().strip()
+    except (OSError, UnicodeError): return default
+
+def integer(path, default=0):
+    try: return int(read(path, str(default)))
+    except ValueError: return default
+
+def run(args, **kwargs):
+    return subprocess.run([str(x) for x in args], check=True, **kwargs)
+
+def output(args):
+    return run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+def atomic(path, data, mode=0o644):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.new-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data.encode() if isinstance(data, str) else data)
+            f.flush(); os.fsync(f.fileno())
+        os.chmod(tmp, mode); os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+def write_json(path, value):
+    atomic(path, json.dumps(value, indent=2) + '\n')
+
+def cpulist(value):
+    result = set()
+    for part in value.strip().split(','):
+        if not part: continue
+        bounds = part.split('-')
+        if len(bounds) > 2: raise Problem('Invalid CPU list: ' + value)
+        start, end = int(bounds[0]), int(bounds[-1])
+        if start < 0 or end < start or end > 65535: raise Problem('Invalid CPU range')
+        result.update(range(start, end + 1))
+    return sorted(result)
+
+def btf_info(path='/sys/kernel/btf/vmlinux'):
+    """Parse BTF types without requiring or installing bpftool for preflight."""
+    raw = Path(path).read_bytes()
+    endian = '<' if raw[:2] == b'\x9f\xeb' else '>'
+    magic, version, flags, hlen, toff, tlen, soff, slen = struct.unpack_from(endian+'HBBIIIII', raw)
+    if magic != 0xeb9f or version != 1: raise Problem('Unsupported kernel BTF format')
+    strings = raw[hlen+soff:hlen+soff+slen]
+    def name(off):
+        end = strings.find(b'\0', off)
+        if end < 0: raise Problem('Malformed BTF string')
+        return strings[off:end].decode('utf-8', 'replace')
+    records = {}; functions = {}; structures = {}; pos = hlen+toff; finish = pos+tlen; idx = 1
+    while pos < finish:
+        no, info, target = struct.unpack_from(endian+'III', raw, pos); pos += 12
+        kind, n = (info >> 24) & 31, info & 0xffff
+        # BTF kinds up through ENUM64; unknown kinds must be handled explicitly.
+        widths = {0:0, 1:4, 2:0, 3:12, 4:12*n, 5:12*n, 6:8*n, 7:0, 8:0,
+                  9:0, 10:0, 11:0, 12:0, 13:8*n, 14:4, 15:12*n, 16:0,
+                  17:4, 18:0, 19:12*n}
+        if kind not in widths: raise Problem(f'Unsupported BTF kind {kind}. Update this program')
+        r = {'kind':kind, 'name':name(no), 'type':target}
+        if kind == 13:
+            r['params'] = [(name(a), b) for a,b in struct.iter_unpack(endian+'II', raw[pos:pos+8*n])]
+        if kind in (4, 5):
+            r['members'] = [name(struct.unpack_from(endian+'I', raw, pos+j*12)[0]) for j in range(n)]
+            structures[r['name']] = r
+        if kind == 12: functions[r['name']] = r
+        records[idx] = r; idx += 1; pos += widths[kind]
+    if pos != finish: raise Problem('Malformed kernel BTF type section')
+    return records, functions, structures, hashlib.sha256(raw).hexdigest()
+
+def check_btf(path='/sys/kernel/btf/vmlinux'):
+    records, functions, structures, digest = btf_info(path)
+    missing = set(REQUIRED) - set(structures.get('sched_ext_ops', {}).get('members', []))
+    if missing: raise KernelUpgradeNeeded('Kernel lacks required scheduler callbacks: '+', '.join(sorted(missing)))
+    bad = []; absent = []
+    for fn in re.findall(r'\b(\w+)\([^\n]*\) __ksym;', PROTOTYPES):
+        if fn not in functions:
+            absent.append(fn); continue
+        proto = records[functions[fn]['type']]
+        params = proto.get('params', [])
+        if params and params[-1][0] == 'aux': bad.append(fn)
+    if bad:
+        raise BTFRepairNeeded('The kernel build omitted sched_ext BTF argument processing ('+
+                      ', '.join(bad[:4])+'). This affects external BPF schedulers, not the built-in scheduler. '
+                      'The install command can rebuild the exact vendor source with corrected BTF tooling after confirmation.')
+    absent = [name for name in absent if name != 'scx_bpf_dsq_reenq']
+    if absent: raise KernelUpgradeNeeded('Kernel lacks required BPF functions: '+', '.join(absent))
+    return digest
+
+def topology(sysroot=Path('/sys'), engine=None):
+    root = Path(sysroot)/'devices/system/cpu'
+    possible = cpulist(read(root/'possible', ''))
+    online = cpulist(read(root/'online', ''))
+    if not possible or not online: raise Problem('CPU topology is unavailable')
+    slots = max(possible)+1
+    if slots > 512: raise Problem('This release supports CPU IDs 0–511')
+    types = {}
+    if engine:
+        for line in output([engine, '--probe-cpus', slots]).splitlines():
+            cpu, typ = map(int, line.split()); types[cpu] = typ
+    result = []; packages = set(); notes = []; keys = {'core':{}, 'l2':{}, 'llc':{}}
+    ranks = {'cpu_capacity':{}, 'CPPC highest_perf':{}, 'core_type':{}}
+    def intern(kind, key):
+        d = keys[kind]
+        if key not in d: d[key] = len(d)
+        return d[key]
+    for cpu in possible:
+        p = root/f'cpu{cpu}'
+        sibling_data = read(p/'topology/thread_siblings_list')
+        siblings = tuple(cpulist(sibling_data if sibling_data is not None else str(cpu)))
+        package = integer(p/'topology/physical_package_id', -1)
+        if cpu in online and package >= 0: packages.add(package)
+        levels = {}; cache_kib = {}
+        for cache in sorted((p/'cache').glob('index*')):
+            if read(cache/'type') not in ('Data', 'Unified'): continue
+            level = integer(cache/'level')
+            shared = tuple(cpulist(read(cache/'shared_cpu_list', str(cpu))))
+            levels[level] = shared
+            size = read(cache/'size', '')
+            match = re.fullmatch(r'(\d+)([KMG]?)', size, re.I)
+            cache_kib[level] = int(match[1]) * {'':1, 'K':1, 'M':1024, 'G':1048576}[match[2].upper()] if match else 0
+        l2 = levels.get(2, siblings)
+        llc = levels[max(levels)] if levels else siblings
+        if not levels and cpu in online: notes.append(f'CPU {cpu}: cache sharing unavailable. Using core locality only')
+        capacity = integer(p/'cpu_capacity')
+        cppc = integer(p/'acpi_cppc/highest_perf')
+        coretype = types.get(cpu, integer(p/'topology/core_type'))
+        ranks['cpu_capacity'][cpu] = max(0,capacity)
+        ranks['CPPC highest_perf'][cpu] = max(0,cppc)
+        ranks['core_type'][cpu] = {0x40:1024,0x20:512}.get(coretype,0)
+        nodes = list(p.glob('node[0-9]*'))
+        node = int(nodes[0].name[4:]) if nodes else 0
+        result.append({'cpu':cpu, 'online':cpu in online, 'core':intern('core',siblings),
+                       'l1':list(levels.get(1,siblings)), 'l2':intern('l2',l2),
+                       'llc':intern('llc',llc), 'llc_level':max(levels) if levels else 0,
+                       'node':node, 'rank':1024, 'capacity_known':False,
+                       'capacity_source':'equal: unknown',
+                       'core_type':coretype, 'siblings':list(siblings), 'siblings_known':sibling_data is not None,
+                       'sibling':next((s for s in siblings if s != cpu), -1),
+                       'l2_kib':cache_kib.get(2,0), 'llc_kib':cache_kib.get(max(levels),0) if levels else 0})
+    if len(packages) > 1: raise Problem('Multi-socket systems are outside this release’s supported scope')
+    active = [c for c in result if c['online']]
+    mixed_types = {0x20,0x40}.issubset({c['core_type'] for c in active})
+    # All online CPUs must use the SAME scale. A missing CPPC value must not
+    # accidentally outrank real CPPC=180 by receiving a fallback value of 1024.
+    for source,values in ranks.items():
+        if not all(values[c['cpu']]>0 for c in active): continue
+        if mixed_types and source!='core_type' and len({values[c['cpu']] for c in active})==1:
+            continue  # A flat generic capacity export must not hide known P/E cores.
+        minimum=min(values[c['cpu']] for c in active)
+        for c in result:
+            value=values[c['cpu']]
+            c.update(rank=value or minimum,capacity_known=bool(value),capacity_source=source if value else 'conservative offline fallback')
+        break
+    else:
+        if any(values[c['cpu']] for values in ranks.values() for c in active):
+            notes.append('Incomplete capacity data: using equal ranks rather than mixing incompatible scales')
+    # Small preferred-core variations do not turn homogeneous Ryzen into a hybrid CPU.
+    hybrid = mixed_types or max(c['rank'] for c in active) >= 1.2*min(c['rank'] for c in active)
+    return {'slots':slots, 'possible':possible, 'online':online, 'hybrid':hybrid, 'cpus':result,
+            'physical_cores':len({c['core'] for c in active}), 'llc_groups':len({c['llc'] for c in active}),
+            'capacity_varies':len({c['rank'] for c in active}) > 1,
+            'notes':notes, 'kernel':platform.release(), 'version':VERSION}
+
+def topology_blob(t):
+    slots = t['slots']; cpus = {c['cpu']:c for c in t['cpus']}
+    # Keep possible CPUs in ordering so ordinary offline/online transitions work.
+    ids = t['possible']
+    raw = bytearray(struct.pack('<8I',3,slots,len(ids),max(c['rank'] for c in cpus.values() if c['online']),t['hybrid'],t['llc_groups'],any(c['online'] and c['core_type']==0x40 for c in cpus.values()),t.get('capacity_varies',len({c['rank'] for c in cpus.values() if c['online']})>1)))
+    core_members = {}
+    for cpu,c in cpus.items(): core_members.setdefault(c['core'], []).append(cpu)
+    def core_flags(c):
+        siblings = c.get('siblings', [])
+        if not c.get('siblings_known') or c['cpu'] not in siblings or len(siblings) not in (1,2): return 0
+        if sorted(core_members[c['core']])!=siblings: return 0
+        for sibling in siblings:
+            other = cpus.get(sibling)
+            if not other or not other.get('siblings_known') or other['core']!=c['core'] or other.get('siblings')!=siblings: return 0
+        if len(siblings)==1: return 1
+        other = next(s for s in siblings if s!=c['cpu'])
+        return 2 if c.get('sibling')==other and cpus[other].get('sibling')==c['cpu'] else 0
+    for cpu in range(slots):
+        c = cpus.get(cpu)
+        raw += struct.pack('<4i4Ii3I',c['core'],c['l2'],c['llc'],c['node'],c['rank'],c['online'],c['capacity_known'],c['core_type'],c.get('sibling',next((s for s in c.get('siblings',[]) if s!=cpu),-1)),c.get('l2_kib',0),c.get('llc_kib',0),core_flags(c)) if c else struct.pack('<4i4Ii3I',-1,-1,-1,-1,0,0,0,0,-1,0,0,0)
+    for cpu in range(slots):
+        here = cpus.get(cpu, cpus[ids[0]])
+        def distance(other):
+            c = cpus[other]
+            level = 0 if cpu==other else 1 if c['core']==here['core'] else 2 if c['l2']==here['l2'] else 3 if c['llc']==here['llc'] else 4
+            return level, c['node']!=here['node'], other
+        order = sorted(ids, key=distance)
+        raw += struct.pack('<'+'I'*slots,*(order+[0]*(slots-len(order))))
+    return bytes(raw)
+
+def root_required():
+    if os.geteuid(): raise Problem('Run this command with sudo')
+
+def active_name():
+    return read('/sys/kernel/sched_ext/root/ops') or read('/sys/kernel/sched_ext/ops') or ''
+
+def current_topology():
+    if active_name()=='core_optimizer':
+        try:
+            value=json.loads((RUN/'topology.json').read_text())
+            online=cpulist(read('/sys/devices/system/cpu/online',''))
+            value['online']=online
+            for cpu in value['cpus']:cpu['online']=cpu['cpu'] in online
+            active=[c for c in value['cpus'] if c['online']]
+            value['physical_cores']=len({c['core'] for c in active})
+            value['llc_groups']=len({c['llc'] for c in active})
+            return value
+        except (OSError,ValueError,KeyError): pass
+    return topology()
+
+def environment_check():
+    if platform.machine() not in ('x86_64', 'aarch64'): raise Problem('Supported build targets: x86_64 and aarch64')
+    if sys.byteorder != 'little': raise Problem('This release requires little-endian Linux')
+    if not Path('/sys/fs/cgroup/cgroup.controllers').exists(): raise Problem('Unified cgroup v2 is required')
+    if read('/sys/devices/system/cpu/isolated',''): raise Problem('Explicitly isolated CPUs are not supported by this release. CPU affinity and cpusets are supported')
+    if not Path('/sys/kernel/btf/vmlinux').is_file(): raise KernelUpgradeNeeded('Kernel BTF is unavailable. CONFIG_DEBUG_INFO_BTF is required')
+    if not Path('/sys/kernel/sched_ext/state').exists(): raise KernelUpgradeNeeded('This kernel does not expose sched_ext')
+    return check_btf()
+
+def compiler():
+    candidates = [shutil.which('clang-'+str(v)) for v in range(22,17,-1)]+[shutil.which('clang')]
+    for c in candidates:
+        if c:
+            version=re.search(r'clang version (\d+)',output([c,'--version']))
+            if version and int(version[1])>=18 and 'bpf' in output([c,'--print-targets']): return c
+    raise Problem('clang 18 or newer with the BPF target is required')
+
+def bpftool():
+    # Ubuntu 24.04 ships a kernel-version wrapper. BTF inspection itself does
+    # not require a tool built for the running kernel, including a repaired one.
+    candidates = [shutil.which('bpftool')]
+    candidates += [str(p) for pattern in ('linux-tools/*/bpftool', '*tools-*/bpftool')
+                   for p in sorted(Path('/usr/lib').glob(pattern), reverse=True)]
+    for binary in dict.fromkeys(candidates):
+        if not binary: continue
+        try:
+            if 'bpftool v' in output([binary,'version']): return binary
+        except (OSError,subprocess.CalledProcessError): pass
+    raise Problem('A working bpftool is required')
+
+def apt_candidate(name):
+    candidate=re.search(r'^\s*Candidate:\s*(\S+)',output(['apt-cache','policy',name]),re.M)
+    return bool(candidate and candidate[1]!='(none)')
+
+def tools_ready():
+    try:
+        compiler()
+        bpftool()
+        for tool in ('cc','pkg-config'): output([tool,'--version'])
+        output(['pkg-config','--atleast-version=1.3.0','libbpf'])
+        output(['pkg-config','--exists','libelf'])
+        return True
+    except (Problem,OSError,subprocess.CalledProcessError): return False
+
+def installed_packages():
+    text = output(['dpkg-query','-W','-f=${binary:Package} ${db:Status-Status}\n'])
+    return {line.rsplit(' ',1)[0] for line in text.splitlines() if line.endswith(' installed')}
+
+def dependencies():
+    if tools_ready(): return
+    if not shutil.which('apt-get'):
+        raise Problem('Install clang, a C compiler, bpftool, pkg-config, libbpf development headers, libelf development headers and zlib development headers, then rerun install')
+    before = installed_packages()
+    helper=kernels.Repair(sys.modules[__name__])
+    helper.report('dependencies','Preparing build tools.')
+    helper.call(['apt-get','update'],label='Updating package lists')
+    packages=['build-essential','pkg-config','libbpf-dev','libelf-dev','zlib1g-dev']
+    try: bpftool()
+    except Problem:
+        if apt_candidate('bpftool'): packages.append('bpftool')
+        else:
+            for name in ('linux-tools-generic-hwe-24.04','linux-tools-'+platform.release(),'linux-tools-generic'):
+                if apt_candidate(name):
+                    packages += ['linux-tools-common',name]
+                    break
+            else: raise Problem('Configured repositories do not provide bpftool or the distribution kernel tools.')
+    try: compiler()
+    except (Problem,OSError,subprocess.CalledProcessError):
+        for version in range(22,17,-1):
+            name='clang-'+str(version)
+            candidate=re.search(r'^\s*Candidate:\s*(\S+)',output(['apt-cache','policy',name]),re.M)
+            if candidate and candidate[1]!='(none)':
+                packages.append(name);break
+        else:
+            raise Problem('Configured APT repositories do not provide clang 18 or newer. No build packages were installed.')
+    try:
+        helper.call(['apt-get','install','-y','--no-install-recommends','--no-remove','--no-upgrade',*packages],label='Installing build tools')
+    finally:
+        added = sorted(installed_packages()-before)
+        record = BASE/'installed-packages.json'
+        old = json.loads(read(record,'[]'))
+        write_json(record,sorted(set(old)|set(added)))
+    if not tools_ready(): raise Problem('Build tool check failed after package installation. Run doctor for details')
+
+def source_digest(source):
+    h = hashlib.sha256()
+    for name in FILES:
+        h.update(name.encode()); h.update((source/name).read_bytes())
+    return h.hexdigest()
+
+def virtual_machine():
+    """Active guest detection; VMX/SVM support or a loaded KVM module is not a VM."""
+    binary=shutil.which('systemd-detect-virt')
+    if binary:
+        try:
+            result=subprocess.run([binary,'--vm'],text=True,stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL,timeout=2)
+            kind=result.stdout.strip()
+            if result.returncode==0 and re.fullmatch(r'[a-zA-Z0-9_-]{1,40}',kind) and kind!='none':
+                return kind
+        except (OSError,subprocess.TimeoutExpired): pass
+    kind=read('/sys/hypervisor/type','')
+    if kind and re.fullmatch(r'[a-zA-Z0-9_-]{1,40}',kind): return kind
+    cpuinfo=read('/proc/cpuinfo','')
+    if re.search(r'^(?:flags|Features)\s*:.*\bhypervisor\b',cpuinfo,re.M): return 'virtual-machine'
+    product=read('/sys/class/dmi/id/product_name','').lower()
+    if any(name in product for name in ('kvm','qemu','virtual machine','vmware virtual','virtualbox','hvm domu')):
+        return 'virtual-machine'
+    return ''
+
+def vm_steal_btf(path,records,structures):
+    fields=set(structures.get('kvm_steal_time',{}).get('members',[]))
+    variables=[i for i,r in records.items() if r['kind']==14 and r['name']=='steal_time']
+    if not {'steal','version'}<=fields or len(variables)!=1: return False
+    variable=variables[0];target=records[variable]['type']
+    for _ in range(32):
+        r=records.get(target,{})
+        if r.get('kind') not in (8,9,10,11,18): break
+        target=r['type']
+    if r.get('kind')!=4 or r.get('name')!='kvm_steal_time': return False
+    # Require the exact typed variable in the per-CPU data section. A same-
+    # named non-per-CPU vendor symbol is not a usable bpf_per_cpu_ptr input.
+    raw=Path(path).read_bytes();endian='<' if raw[:2]==b'\x9f\xeb' else '>'
+    _,_,_,hlen,toff,_,_,_=struct.unpack_from(endian+'HBBIIIII',raw)
+    pos=hlen+toff
+    for record in records.values():
+        _,info,_=struct.unpack_from(endian+'III',raw,pos);pos+=12
+        kind,n=(info>>24)&31,info&0xffff
+        if kind==15 and record['name']=='.data..percpu':
+            return any(t==variable for t,_,_ in struct.iter_unpack(endian+'III',raw[pos:pos+12*n]))
+        widths={0:0,1:4,2:0,3:12,4:12*n,5:12*n,6:8*n,7:0,8:0,9:0,10:0,11:0,
+                12:0,13:8*n,14:4,15:12*n,16:0,17:4,18:0,19:12*n}
+        pos+=widths[kind]
+    return False
+
+def vm_build_mode(btf):
+    kind=virtual_machine() if platform.machine()=='x86_64' else ''
+    steal=False
+    if kind:
+        records,_,structures,_=btf_info(btf)
+        steal=vm_steal_btf(btf,records,structures)
+    return {'vm':bool(kind),'kvm_steal':steal}
+
+def _build(source=SOURCE, dest=None, btf='/sys/kernel/btf/vmlinux', topo=None):
+    digest = check_btf(btf)
+    t = topo or topology()
+    mode=vm_build_mode(btf)
+    mode_key='vm-kvm' if mode['kvm_steal'] else 'vm' if mode['vm'] else 'native'
+    key = hashlib.sha256((digest+source_digest(source)+str(t['slots'])+platform.machine()+mode_key).encode()).hexdigest()[:24]
+    target = Path(dest) if dest else CACHE/key
+    marker = target/'complete.json'
+    prior=kernels.get_json(marker)
+    if prior.get('btf_sha256')==digest and prior.get('source_sha256')==source_digest(source) and prior.get('slots')==t['slots'] and prior.get('vm_mode')==mode and all((target/n).is_file() for n in ('engine','engine.bpf.o')):
+        t=topology(engine=target/'engine') if topo is None else t
+        atomic(target/'topology.bin',topology_blob(t));write_json(target/'topology.json',t)
+        return target
+    target.parent.mkdir(parents=True,exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='.build-',dir=target.parent))
+    try:
+        cflags = output(['pkg-config','--cflags','libbpf','libelf']).split()
+        libs = output(['pkg-config','--libs','libbpf','libelf']).split()
+        meter = kernels.Progress('Scheduler build', total=3)
+        with (stage/'vmlinux.h').open('w') as f:
+            kernels.progress_command([bpftool(),'btf','dump','file',btf,'format','c'],meter,0,stdout=f)
+        native_reenqueue = 'scx_bpf_dsq_reenq' in btf_info(btf)[1]
+        declarations = PROTOTYPES if native_reenqueue else '\n'.join(line for line in PROTOTYPES.splitlines() if 'scx_bpf_dsq_reenq(' not in line)
+        atomic(stage/'compat.h', '#define LCO_NATIVE_REENQ '+str(int(native_reenqueue))+'\n'+declarations+'\n')
+        arch = 'x86' if platform.machine()=='x86_64' else 'arm64'
+        common = ['-O2','-g','-Wall','-Werror',f'-DLCO_CPU_SLOTS={t["slots"]}',f'-I{source}',f'-I{stage}']+cflags
+        if mode['vm']: common+=['-DLCO_VM=1','-DLCO_KVM_STEAL='+str(int(mode['kvm_steal']))]
+        kernels.progress_command([compiler(),'-target','bpf',f'-D__TARGET_ARCH_{arch}',*common,'-c',source/'engine.bpf.c','-o',stage/'engine.bpf.o'],meter,1)
+        kernels.progress_command(['cc','-std=gnu11','-Wextra',*common,source/'engine.c',*libs,'-lz','-o',stage/'engine'],meter,2)
+        if topo is None: t = topology(engine=stage/'engine')
+        atomic(stage/'topology.bin',topology_blob(t));write_json(stage/'topology.json',t)
+        write_json(stage/'complete.json',{'version':VERSION,'btf_sha256':digest,'source_sha256':source_digest(source),'slots':t['slots'],'kernel':platform.release(),'vm_mode':mode})
+        # Generated BTF is only a build input; retain the small runtime files.
+        (stage/'vmlinux.h').unlink();(stage/'compat.h').unlink()
+        if target.exists(): shutil.rmtree(target)
+        os.replace(stage,target)
+    finally:
+        if stage.exists(): shutil.rmtree(stage)
+    return target
+
+def build(source=SOURCE, dest=None, btf='/sys/kernel/btf/vmlinux', topo=None):
+    CACHE.mkdir(parents=True,exist_ok=True)
+    with (CACHE/'build.lock').open('w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        return _build(source,dest,btf,topo)
+
+UNIT_TEXT = '''[Unit]
+Description=Linux Core Optimizer CPU scheduler
+After=local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/linux-core-optimizer run
+ExecStopPost=/usr/local/bin/linux-core-optimizer service-exit
+TimeoutStartSec=300
+TimeoutStopSec=30
+WatchdogSec=15
+Restart=no
+LimitMEMLOCK=infinity
+RuntimeDirectory=linux-core-optimizer
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0022
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+'''
+
+def systemctl(*args):
+    try:return run(['systemctl',*args],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        raise Problem((exc.stderr or '').strip() or 'Service operation failed: '+' '.join(args)) from exc
+
+def switch_current(path):
+    temp=BASE/'current.new'
+    with contextlib.suppress(FileNotFoundError):temp.unlink()
+    temp.symlink_to(path);os.replace(temp,BASE/'current')
+
+class SchedulerHandoff:
+    """Coordinate the process which owns the live sched_ext link, not its name.
+
+    Service drop-ins prevent restart during an update. Standalone loaders get
+    SIGINT through a pidfd after their kernel-link ownership is rechecked.
+    No command lines, environments or unrelated BPF programs are changed.
+    """
+    SYSTEM = Path('/etc/systemd/system')
+    PROC = Path('/proc')
+    DROPIN = '90-linux-core-optimizer-owner.conf'
+    KNOWN = {'scx.service','scx_loader.service','scx-loader.service'}
+    BINARY = re.compile(r'(?:^|[/\s=])scx_[A-Za-z0-9_+-]+(?=[\s;}]|$)')
+
+    def __init__(self):
+        self.state=BASE/'scheduler-handoff.json'
+        self.owner=BASE/'scheduler-owner'
+        self.content='# Managed by Linux Core Optimizer\n[Unit]\nConditionPathExists=!'+str(self.owner)+'\n'
+        self._tool=None
+
+    @staticmethod
+    def valid(name):
+        return bool(re.fullmatch(r'[A-Za-z0-9_.@:\\-]+\.service',name)) and not name.endswith('@.service') and not name.startswith('user@')
+
+    def split(self,key):
+        match=re.fullmatch(r'user@(\d+):(.+)',key)
+        uid,name=(int(match[1]),match[2]) if match else (None,key)
+        if not self.valid(name) or name==UNIT: raise Problem('Invalid scheduler service in handoff state: '+key)
+        return uid,name
+
+    @staticmethod
+    def user_prefix(uid):
+        import pwd
+        user=pwd.getpwuid(uid)
+        return ['runuser','-u',user.pw_name,'--','env',
+                'XDG_RUNTIME_DIR=/run/user/'+str(uid),
+                'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/'+str(uid)+'/bus']
+
+    def call(self,*args,uid=None):
+        command=['systemctl','--no-pager']+(['--user'] if uid is not None else [])+list(args)
+        if uid is not None: command=self.user_prefix(uid)+command
+        try:
+            result=subprocess.run(command,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise Problem('Timed out while coordinating scheduler services: '+' '.join(args)) from exc
+        if result.returncode and not (args and args[0]=='show' and 'LoadState=not-found' in result.stdout):
+            raise Problem('Scheduler handoff: '+(result.stderr.strip() or 'systemctl '+ ' '.join(args)+' failed'))
+        return result.stdout
+
+    def service(self,key,*args):
+        uid,name=self.split(key)
+        return self.call(*args,name,uid=uid) if uid is not None else self.call(*args,name)
+
+    def info(self,key):
+        text=self.service(key,'show','--property=Id,LoadState,ActiveState,UnitFileState,ExecStart,MainPID')
+        return dict(line.split('=',1) for line in text.splitlines() if '=' in line)
+
+    def process_service(self,proc):
+        for line in (read(proc/'cgroup','') or '').splitlines():
+            fields=line.split(':',2)
+            if len(fields)!=3 or (fields[1] and 'name=systemd' not in fields[1]): continue
+            parts=fields[2].split('/')
+            user=next((i for i,p in enumerate(parts) if re.fullmatch(r'user@\d+\.service',p)),None)
+            candidates=parts[user+1:] if user is not None else parts
+            name=next((p for p in reversed(candidates) if self.valid(p) and p!=UNIT),'')
+            if name:
+                return 'user@'+parts[user][5:-8]+':'+name if user is not None else name
+        return None
+
+    def process_units(self):
+        units=set()
+        live=active_name()
+        for proc in self.PROC.iterdir():
+            if not proc.name.isdigit(): continue
+            try: binary=Path(os.readlink(proc/'exe')).name.removesuffix(' (deleted)')
+            except OSError: continue
+            if not re.fullmatch(r'scx_[A-Za-z0-9_+-]+',binary) and not (live and live!='core_optimizer' and binary==live): continue
+            key=self.process_service(proc)
+            if key:
+                info=self.info(key)
+                if (info.get('MainPID')==proc.name or key in self.KNOWN or
+                    self.BINARY.search(info.get('ExecStart',''))): units.add(key)
+        return units
+
+    def discover(self,owners=()):
+        names=set(self.KNOWN)
+        for command in ('list-unit-files','list-units'):
+            for line in self.call(command,'--type=service','--all','--plain','--no-legend').splitlines():
+                fields=line.split()
+                if fields and self.valid(fields[0]): names.add(fields[0])
+        owners=set(owners)|self.process_units()
+        names.update(key for key in owners if not key.startswith('user@'))
+        result={}
+        ordered=sorted(names-{UNIT})
+        for start in range(0,len(ordered),64):
+            text=self.call('show',*ordered[start:start+64],'--property=Id,LoadState,ActiveState,UnitFileState,ExecStart,MainPID')
+            for block in text.strip().split('\n\n'):
+                info=dict(line.split('=',1) for line in block.splitlines() if '=' in line)
+                name=info.get('Id','')
+                if not self.valid(name) or name==UNIT or info.get('LoadState') not in ('loaded','masked'): continue
+                if name in self.KNOWN or name in owners or self.BINARY.search(info.get('ExecStart','')):
+                    result[name]=info
+        for key in sorted(k for k in owners if k.startswith('user@')):
+            info=self.info(key)
+            if info.get('LoadState') in ('loaded','masked'): result[key]=info
+        return result
+
+    def bpf(self,*args):
+        if self._tool is None: self._tool=bpftool()
+        command=[self._tool,'--json',*map(str,args)]
+        label='bpftool '+' '.join(map(str,args))
+        try:
+            p=subprocess.run(command,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise SchedulerProbeError(label+' timed out while reading scheduler ownership') from exc
+        try: value=json.loads(p.stdout) if p.stdout.strip() else None
+        except ValueError: value=None
+        rows=value if isinstance(value,list) else [value]
+        errors=[str(row['error']) for row in rows if isinstance(row,dict) and row.get('error')]
+        if p.returncode or errors:
+            # In JSON mode bpftool reports errors on stdout, not just stderr.
+            detail=' | '.join(dict.fromkeys(errors+[p.stderr.strip()])) .strip(' |')
+            if not detail: detail=p.stdout.strip() or 'no error details returned'
+            raise SchedulerProbeError(label+' failed (exit '+str(p.returncode)+'): '+detail[:1500])
+        if p.stdout.strip() and value is None and p.stdout.strip()!='null':
+            raise SchedulerProbeError(label+' returned unreadable ownership data: '+p.stdout.strip()[:500])
+        return value
+
+    def kernel_state(self):
+        # sysfs and BPF enumeration are separate reads. The generation catches
+        # a supervisor reattaching the same scheduler name between them.
+        return (active_name(), read('/sys/kernel/sched_ext/state'),
+                read('/sys/kernel/sched_ext/enable_seq'))
+
+    @staticmethod
+    def settled(state):
+        name,phase,_=state
+        return (not name and phase in (None,'','disabled') or
+                name=='core_optimizer' and phase in (None,'','enabled'))
+
+    def process_alive(self,record):
+        stat=read(self.PROC/str(record['pid'])/'stat','').rsplit(')',1)
+        fields=stat[1].split() if len(stat)==2 else []
+        return len(fields)>=20 and fields[19]==record['starttime'] and fields[0] not in ('Z','X')
+
+    def wait_shutdown(self,state,processes,deadline):
+        # Do not enumerate the maps a loader is actively tearing down. Watch
+        # its lifetime and the kernel's state instead. Pinned links left by an
+        # exited loader are handled on the next pass through claim().
+        while time.monotonic()<deadline:
+            if self.kernel_state()!=state or not any(self.process_alive(p) for p in processes): return
+            time.sleep(.05)
+
+    @staticmethod
+    def ops_names(value):
+        if isinstance(value,list):
+            return [name for part in value for name in SchedulerHandoff.ops_names(part)]
+        if not isinstance(value,dict): return []
+        result=[]
+        for key,part in value.items():
+            if key=='bpf_struct_ops_sched_ext_ops' and isinstance(part,dict):
+                name=part.get('data',{}).get('name')
+                if isinstance(name,list):
+                    if all(isinstance(c,int) and 0<=c<256 for c in name): name=bytes(name).split(b'\0',1)[0].decode('ascii','replace')
+                    elif all(isinstance(c,str) and len(c)<=1 for c in name): name=''.join(name)
+                if isinstance(name,str): result.append(name.split('\0',1)[0])
+            else: result.extend(SchedulerHandoff.ops_names(part))
+        return result
+
+    def live_links(self,live):
+        if not live or live=='core_optimizer': return {}
+        maps=self.bpf('struct_ops','show') or []
+        if isinstance(maps,dict): maps=[maps]
+        matched=set()
+        for item in maps:
+            if item.get('kernel_struct_ops') not in ('sched_ext_ops','bpf_struct_ops_sched_ext_ops'): continue
+            ident=item.get('id')
+            if not isinstance(ident,int): continue
+            if live in self.ops_names(self.bpf('struct_ops','dump','id',ident)): matched.add(ident)
+        links=self.bpf('link','show') or []
+        if isinstance(links,dict): links=[links]
+        return {item['id']:item['map_id'] for item in links
+                if item.get('type') in ('struct_ops',9) and item.get('map_id') in matched and isinstance(item.get('id'),int)}
+
+    def held_links(self,proc,links):
+        found=set()
+        try:
+            for fd in (proc/'fd').iterdir():
+                try:
+                    if 'bpf-link' not in os.readlink(fd).replace('_','-'): continue
+                    fields=dict(line.split(':',1) for line in (read(proc/'fdinfo'/fd.name,'') or '').splitlines() if ':' in line)
+                    link=int(fields.get('link_id',0)); mid=int(fields.get('map_id',0))
+                    if link in links and links[link]==mid: found.add(link)
+                except (OSError,ValueError): continue
+        except OSError: pass
+        return found
+
+    def live_processes(self,links):
+        result=[]
+        if not links: return result
+        for proc in self.PROC.iterdir():
+            if not proc.name.isdigit(): continue
+            held=self.held_links(proc,links)
+            if not held: continue
+            stat=read(proc/'stat','').rsplit(')',1)
+            if len(stat)!=2: continue
+            fields=stat[1].split()
+            if len(fields)<20: continue
+            try: exe=os.readlink(proc/'exe')
+            except OSError: exe='unavailable'
+            result.append({'pid':int(proc.name),'starttime':fields[19], 'exe':exe,
+                           'service':self.process_service(proc),'links':sorted(held)})
+        return result
+
+    def guard(self,key):
+        uid,name=self.split(key)
+        if uid is None: return self.SYSTEM/(name+'.d')/self.DROPIN
+        import pwd
+        return Path(pwd.getpwuid(uid).pw_dir)/'.config/systemd/user'/(name+'.d')/self.DROPIN
+
+    def guard_edit(self,key,action,data=None):
+        """Operate on a user's configuration as that user, never as root."""
+        uid,name=self.split(key)
+        path=self.guard(key)
+        script='''import os,sys,json,tempfile
+from pathlib import Path
+p=Path(sys.argv[1]); action=sys.argv[2]; value=json.load(sys.stdin)
+if p.is_symlink(): raise RuntimeError('Refusing a symlink at '+str(p))
+if action=='read':
+ print(json.dumps(p.read_text() if p.exists() else None))
+elif action=='write':
+ p.parent.mkdir(parents=True,exist_ok=True)
+ fd,tmp=tempfile.mkstemp(dir=p.parent,prefix='.lco-')
+ try:
+  with os.fdopen(fd,'w') as f: f.write(value); f.flush(); os.fsync(f.fileno())
+  os.chmod(tmp,0o644); os.replace(tmp,p)
+ finally:
+  if os.path.exists(tmp): os.unlink(tmp)
+elif action=='remove':
+ if p.exists() and p.read_text()==value:
+  p.unlink()
+  try: p.parent.rmdir()
+  except OSError: pass
+'''
+        if uid is None:
+            if path.is_symlink(): raise Problem('An unrelated service setting occupies '+str(path))
+            if action=='read': return path.read_text() if path.exists() else None
+            if action=='write': atomic(path,data)
+            elif action=='remove' and path.exists() and path.read_text()==data:
+                path.unlink()
+                with contextlib.suppress(OSError): path.parent.rmdir()
+            return None
+        command=self.user_prefix(uid)+['/usr/bin/python3','-c',script,str(path),action]
+        p=subprocess.run(command,input=json.dumps(data),text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        if p.returncode: raise Problem('Cannot coordinate user scheduler '+key+': '+p.stderr.strip())
+        return json.loads(p.stdout) if action=='read' else None
+
+    def reload(self,keys):
+        self.call('daemon-reload')
+        for uid in sorted({self.split(k)[0] for k in keys if k.startswith('user@')}):
+            if Path('/run/user',str(uid),'bus').exists(): self.call('daemon-reload',uid=uid)
+
+    def stop_process(self,record,links):
+        pid=record['pid']
+        if pid<=1 or pid==os.getpid(): raise Problem('Refusing to stop a system manager as a scheduler loader')
+        try: fd=os.pidfd_open(pid)
+        except ProcessLookupError: return False
+        try:
+            proc=self.PROC/str(pid)
+            stat=read(proc/'stat','').rsplit(')',1)
+            if len(stat)!=2 or len(stat[1].split())<20 or stat[1].split()[19]!=record['starttime']: return False
+            if not self.held_links(proc,links): return False
+            # SIGINT is the scheduler's normal Ctrl+C shutdown path. No process
+            # group, session, terminal or unrelated BPF owner is signalled.
+            signal.pidfd_send_signal(fd,signal.SIGINT)
+            return True
+        except ProcessLookupError: return False
+        finally: os.close(fd)
+
+    def claim(self):
+        saved=kernels.get_json(self.state)
+        records=dict(saved.get('units',{})); standalone=list(saved.get('standalone',[]))
+        original=self.state.read_bytes() if self.state.exists() else None
+        owned=self.owner.exists(); prior={}; was_running=set(); touched=set(); stopped=[]
+        def save(): write_json(self.state,{'units':records,'standalone':standalone})
+        def pause(units):
+            # Validate this entire batch before stopping any of its services.
+            for key in units:
+                if key in touched: continue
+                value=self.guard_edit(key,'read')
+                if value is not None and value!=self.content: raise Problem('An unrelated service setting occupies '+str(self.guard(key)))
+                prior[key]=value
+            for key,info in units.items():
+                if key in touched: continue
+                active=info.get('ActiveState') in ('active','activating','reloading')
+                if active: was_running.add(key)
+                records.setdefault(key,{'was_active':active,'unit_file_state':info.get('UnitFileState','')})
+                save(); atomic(self.owner,'Linux Core Optimizer owns scheduler activation\n')
+                self.guard_edit(key,'write',self.content); touched.add(key)
+            self.reload(units)
+            for key in units:
+                paths=self.service(key,'show','--property=DropInPaths','--value')
+                if str(self.guard(key)) not in paths:
+                    raise Problem('systemd did not load the scheduler handoff setting for '+key)
+                self.service(key,'stop')
+                if self.info(key).get('ActiveState') not in ('inactive','failed'):
+                    raise Problem('Scheduler service did not stop: '+key)
+        try:
+            units=self.discover()
+            for key in records:
+                if key not in units:
+                    uid,_=self.split(key)
+                    if uid is not None and not Path('/run/user',str(uid),'bus').exists(): continue
+                    info=self.info(key)
+                    if info.get('LoadState') in ('loaded','masked'): units[key]=info
+            if units: pause(units)
+            save(); atomic(self.owner,'Linux Core Optimizer owns scheduler activation\n')
+            # A supervisor may start its child only after the old scheduler
+            # detaches. Resolve the live link again instead of trusting a PID.
+            deadline=time.monotonic()+20
+            signalled=set(); detached=set(); last_error=None
+            while True:
+                state=self.kernel_state()
+                if self.settled(state): break
+                live,phase,_=state
+                if time.monotonic()>=deadline:
+                    if last_error: raise last_error
+                    raise Problem('Scheduler '+(live or 'transition')+' did not finish releasing the CPU scheduler. '
+                                  'Run linux-core-optimizer handoff-status for its process and service.')
+                if phase in ('enabling','disabling') or not live:
+                    time.sleep(.05)
+                    continue
+                try:
+                    links=self.live_links(live)
+                    # Never act on a snapshot from a scheduler that was
+                    # detached or replaced while bpftool was reading it.
+                    if self.kernel_state()!=state: continue
+                    processes=self.live_processes(links)
+                    if self.kernel_state()!=state: continue
+                    fresh={}
+                    for proc in processes:
+                        key=proc['service']
+                        if not key or key in touched: continue
+                        info=self.info(key)
+                        # A loader started inside a terminal must not cause
+                        # that terminal's service to be stopped as a unit.
+                        if (info.get('MainPID')==str(proc['pid']) or
+                            key in self.KNOWN or self.BINARY.search(info.get('ExecStart',''))):
+                            fresh[key]=info
+                    if self.kernel_state()!=state: continue
+                    if fresh:
+                        pause(fresh)
+                        last_error=None
+                        continue
+                    if not links:
+                        # An empty object list can precede the final sysfs
+                        # transition. Wait instead of rejecting normal exit.
+                        time.sleep(.05)
+                        continue
+                    last_error=None
+                    waiting=[]
+                    for proc in processes:
+                        token=(proc['pid'],proc['starttime'])
+                        if token not in signalled and self.stop_process(proc,links):
+                            signalled.add(token); stopped.append(proc)
+                            name=Path(proc['exe']).name.removesuffix(' (deleted)')
+                            if name not in standalone: standalone.append(name)
+                            save()
+                            print('Stopping scheduler loader: '+name+' (PID '+str(proc['pid'])+')',flush=True)
+                        if token in signalled: waiting.append(proc)
+                    if waiting:
+                        self.wait_shutdown(state,waiting,deadline)
+                        continue
+                    if not processes:
+                        # Only detach an exact, verified scheduler link. A
+                        # simultaneous normal detach is handled by the retry.
+                        for link in links:
+                            if self.kernel_state()!=state: break
+                            if link not in detached:
+                                self.bpf('link','detach','id',link); detached.add(link)
+                                if 'pinned '+live not in standalone: standalone.append('pinned '+live)
+                                save()
+                except SchedulerProbeError as exc:
+                    # BPF objects have shorter lifetimes than this operation.
+                    # Recheck the kernel on the next iteration. A persistent
+                    # failure still stops the transaction with the real error.
+                    last_error=exc
+                time.sleep(.05)
+
+        except BaseException:
+            for key,value in prior.items():
+                if value is None: self.guard_edit(key,'remove',self.content)
+                else: self.guard_edit(key,'write',value)
+            if not owned: self.owner.unlink(missing_ok=True)
+            if original is None: self.state.unlink(missing_ok=True)
+            else: atomic(self.state,original)
+            self.reload(prior)
+            for key in sorted(was_running): self.service(key,'start')
+            if stopped: print('Standalone scheduler loaders were stopped. Their original launch commands can start them again.',file=sys.stderr)
+            raise
+        if was_running: print('Paused scheduler services: '+', '.join(sorted(was_running)),flush=True)
+        return bool(touched or stopped or standalone)
+
+    def release(self):
+        saved=kernels.get_json(self.state); records=saved.get('units',{})
+        for key in records: self.guard_edit(key,'remove',self.content)
+        self.owner.unlink(missing_ok=True)
+        self.reload(records)
+        for key,record in records.items():
+            uid,_=self.split(key)
+            if uid is not None and not Path('/run/user',str(uid),'bus').exists(): continue
+            info=self.info(key)
+            if record.get('was_active') and info.get('LoadState')=='loaded' and info.get('UnitFileState','')==record.get('unit_file_state',''):
+                self.service(key,'start')
+        self.state.unlink(missing_ok=True)
+        if saved.get('standalone'): print('Previously stopped standalone schedulers: '+', '.join(saved['standalone'])+'. Start them with their original launch commands if wanted.')
+
+    def diagnose(self):
+        live=active_name()
+        links=self.live_links(live)
+        result={'scheduler':live or 'Linux built-in','links':links,'processes':self.live_processes(links),
+                'services':self.discover(),'saved_handoff':kernels.get_json(self.state)}
+        print(json.dumps(result,indent=2))
+
+def require_no_pending_uninstall():
+    if (kernels.STATE/'uninstall.json').exists():
+        plan=kernels.get_json(kernels.STATE/'uninstall.json')
+        raise Problem(plan.get('message') or 'Uninstall is pending. Run sudo linux-core-optimizer uninstall to check its state before reinstalling. Kernel files are retained until startup is verified.')
+
+def install(build_jobs=None):
+    root_required()
+    require_no_pending_uninstall()
+    repair_needed=False
+    upgrade_needed=False
+    try: environment_check()
+    except BTFRepairNeeded: repair_needed=True
+    except KernelUpgradeNeeded:
+        kernels.HWEUpgrade(sys.modules[__name__]).supported()
+        upgrade_needed=True
+    topology()
+    current=active_name()
+    if current=='core_optimizer' and subprocess.run(['systemctl','is-active','--quiet',UNIT]).returncode:
+        raise Problem('A foreground or separately managed copy is active. Stop that copy before installation.')
+    if not Path('/run/systemd/system').is_dir(): raise Problem('Automatic installation requires systemd. Use build and run on other init systems')
+    dependencies()
+    for name in FILES:
+        if not (SOURCE/name).is_file(): raise Problem('Source bundle is incomplete: '+name)
+    if not repair_needed and not upgrade_needed:
+        build()
+    tag=VERSION+'-'+source_digest(SOURCE)[:12]
+    release=BASE/'releases'/tag
+    if not release.exists():
+        release.parent.mkdir(parents=True,exist_ok=True)
+        stage=Path(tempfile.mkdtemp(prefix='.release-',dir=release.parent))
+        try:
+            for name in FILES: shutil.copyfile(SOURCE/name,stage/name)
+            os.chmod(stage/'linux-core-optimizer',0o755)
+            os.replace(stage,release)
+        finally:
+            if stage.exists():shutil.rmtree(stage)
+    elif source_digest(release)!=source_digest(SOURCE):
+        raise Problem('Existing release contents do not match their source digest')
+    old_unit=UNIT_FILE.read_bytes() if UNIT_FILE.exists() else None
+    old=(BASE/'current').resolve() if (BASE/'current').exists() else None
+    was_active=current=='core_optimizer'
+    was_enabled=subprocess.run(['systemctl','is-enabled','--quiet',UNIT]).returncode==0
+    # Refuse to overwrite an unrelated command or unit.
+    if LINK.exists() and not (LINK.is_symlink() and str(LINK.resolve()).startswith(str(BASE)+'/')):
+        raise Problem(str(LINK)+' already exists and is not owned by this installer')
+    existing=read(UNIT_FILE)
+    if existing and 'Description=Linux Core Optimizer CPU scheduler' not in existing: raise Problem('An unrelated systemd unit occupies '+str(UNIT_FILE))
+    handoff=SchedulerHandoff()
+    claimed=False
+    transition=False
+    try:
+        if not repair_needed and not upgrade_needed:
+            # Block automatic replacements before detaching the working copy.
+            handoff.claim()
+            claimed=True
+        transition=True
+        if was_active:systemctl('stop',UNIT)
+        switch_current(release)
+        LINK.parent.mkdir(parents=True,exist_ok=True)
+        with contextlib.suppress(FileNotFoundError): LINK.unlink()
+        LINK.symlink_to(BASE/'current'/'linux-core-optimizer')
+        atomic(UNIT_FILE,UNIT_TEXT)
+        kernels.install_hooks(sys.modules[__name__])
+        systemctl('daemon-reload');systemctl('enable',UNIT)
+        kernels.prepare_pop_boot(sys.modules[__name__])
+        if upgrade_needed:
+            kernels.HWEUpgrade(sys.modules[__name__]).install_kernel(build_jobs=build_jobs)
+            return
+        if repair_needed:
+            kernels.Repair(sys.modules[__name__]).repair(platform.release(), build_jobs=build_jobs)
+            return
+        systemctl('start',UNIT)
+        if active_name()!='core_optimizer':raise Problem('Service started without expected kernel scheduler identity')
+    except BaseException:
+        if not transition: raise
+        subprocess.run(['systemctl','stop',UNIT],check=False)
+        restored=False
+        lifecycle_installed=bool(kernels.get_json(kernels.BOOT_STATE) or kernels.DRIVER_HOOK.is_file())
+        if old and not lifecycle_installed:
+            if old_unit:atomic(UNIT_FILE,old_unit);subprocess.run(['systemctl','daemon-reload'],check=False)
+            switch_current(old)
+            if was_active or (claimed and was_enabled):
+                restored=subprocess.run(['systemctl','start',UNIT],check=False).returncode==0 and active_name()=='core_optimizer'
+        if not was_enabled:subprocess.run(['systemctl','disable',UNIT],check=False)
+        if claimed and not restored: handoff.release()
+        outcome=('setup paused with the working kernels retained' if lifecycle_installed else
+                 'previous release restarted' if restored else 'previous release retained but not running' if old else 'installation retained for diagnosis')
+        print('Activation failed. '+outcome+'. Inspect: journalctl -u '+UNIT+' -b',file=sys.stderr)
+        raise
+    print('Installed and active. Boot activation enabled. Run: linux-core-optimizer status --details')
+
+def status(details=False, as_json=False):
+    live=active_name()
+    try:s=json.loads(read(RUN/'status.json','{}'))
+    except ValueError:s={}
+    fresh=time.monotonic_ns()-s.get('updated_monotonic_ns',0)<5_000_000_000
+    pid=s.get('pid',0)
+    owned=bool(pid and read(f'/proc/{pid}/comm')=='engine')
+    active=live=='core_optimizer' and s.get('state')=='active' and fresh and owned
+    enabled=bool(shutil.which('systemctl')) and subprocess.run(['systemctl','is-enabled','--quiet',UNIT],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0
+    events={}
+    for line in (read('/sys/kernel/sched_ext/root/events','') or '').splitlines():
+        fields=line.split()
+        if len(fields)==2 and fields[1].isdigit(): events[fields[0]]=int(fields[1])
+    result={'verified_active':active,'kernel_scheduler':live or 'built-in','service_enabled':enabled,
+            'kernel_events':events,
+            'kernel_job':kernels.get_json(kernels.STATE/'job.json'),
+            'boot_drivers':kernels.get_json(kernels.STATE/'driver-status.json'),
+            'last_service_failure':kernels.get_json(kernels.STATE/'service-failure.json'),
+            'uninstall':kernels.get_json(kernels.STATE/'uninstall.json'),
+            'secure_boot':kernels.secure_boot(),'record':s}
+    t2_notice=kernels.T2Boot(sys.modules[__name__]).notice()
+    if t2_notice:result['t2_boot']=t2_notice
+    if as_json:print(json.dumps(result,indent=2))
+    else:
+        print('Linux Core Optimizer:', 'ACTIVE — kernel identity and live loader verified' if active else 'NOT VERIFIED ACTIVE')
+        print('Kernel scheduler:',live or 'built-in');print('Boot activation:',result['service_enabled'])
+        if result['uninstall']:
+            plan=result['uninstall']
+            print('Uninstall:',plan.get('phase','pending'),'—',plan.get('message') or 'Waiting for verified startup of '+plan.get('target','the official kernel')+'. Working kernel files are retained.')
+        job=result['kernel_job']
+        if job:print('Kernel setup:',job.get('phase'), '—',job.get('message',''))
+        if result['boot_drivers'].get('phase')=='failed':
+            print('Boot drivers:',result['boot_drivers'].get('message','A driver check needs attention.'))
+        if not active and t2_notice:print(t2_notice['message'])
+        if not active and not t2_notice and result['last_service_failure']:print(result['last_service_failure'].get('message',''))
+        print('Secure Boot:', {True:'enabled',False:'disabled',None:'unknown'}[result['secure_boot']])
+        vm=s.get('virtual_machine',{})
+        if vm.get('enabled'):
+            print('Virtual machine: guest-aware placement; host steal telemetry',
+                  'active' if vm.get('kvm_steal') else 'unavailable — ordinary progress estimates retained')
+        gpu=s.get('frame_detection',{})
+        if gpu:
+            print('Frame detection:', 'ready' if gpu.get('available') else 'unavailable',
+                  f"— {gpu.get('hooks',0)} presentation/resolver hooks")
+            if gpu.get('attach_errors') or gpu.get('inaccessible_mappings'):
+                print('Frame detection issues:',gpu.get('attach_errors',0),'failed hooks and',gpu.get('inaccessible_mappings',0),'unreadable library mappings')
+        if s.get('reason'):print('Last reason:',s['reason'])
+        if details:
+            t=current_topology();print(f"Topology: {len(t['online'])} logical CPUs, {t['physical_cores']} cores, {t['llc_groups']} LLC groups")
+            print('Unequal-capacity preference:',t['hybrid'])
+            for f in s.get('recent_frame_threads',[]):
+                print(f"  Frame thread: {f['name']} · PID {f['pid']} / TID {f['tid']} · CPU {f['cpu']}"
+                      f" · interval {f['period_ns']/1e6:.2f} ms · CPU work {f['cpu_work_ns']/1e6:.2f} ms")
+            for k,v in s.get('counters',{}).items():print(f'  {k}: {v}')
+            for k,v in events.items():print(f'  {k}: {v}')
+            print('Wait time includes delays caused by CPU limits set on apps or services.')
+            print('Related work prefers nearby caches. It can use other allowed cores when needed.')
+            print('Core speed ratings come from the system hardware information.')
+            print('Loader CPU time covers the background service. It does not include scheduler work inside the kernel.')
+            print('Journal: journalctl -u '+UNIT+' -b --no-pager')
+    return 0 if active else 1
+
+def doctor(show_secure_boot=True):
+    print('Linux Core Optimizer',VERSION,'— compatibility check')
+    print('Kernel:',platform.release());print('Active sched_ext:',active_name() or 'none')
+    ok=True
+    for label,fn in [('kernel interfaces',environment_check),('CPU topology',topology)]:
+        try:
+            value=fn();print(label+': PASS')
+            if isinstance(value,dict):
+                print(f"  {len(value['online'])} logical CPUs / {value['physical_cores']} physical cores / {value['llc_groups']} LLC groups")
+                for group in sorted({c['llc'] for c in value['cpus']}):
+                    print('  LLC '+str(group)+': '+','.join(str(c['cpu']) for c in value['cpus'] if c['llc']==group))
+                for note in value['notes']:print('  '+note)
+        except (Problem,OSError,ValueError) as e:
+            ok=False
+            notice=kernels.T2Boot(sys.modules[__name__]).notice() if isinstance(e,BTFRepairNeeded) else {}
+            if notice:print(label+': RESTART REQUIRED — '+notice['message'])
+            else:print(label+': FAIL — '+str(e))
+    print('Build tools:', 'available' if tools_ready() else 'install command can install missing APT dependencies')
+    if show_secure_boot: print('Secure Boot:',{True:'enabled',False:'disabled',None:'unknown'}[kernels.secure_boot()])
+    if ok:
+        native = 'scx_bpf_dsq_reenq' in btf_info()[1]
+        print('Queue updates:', 'native kernel helper' if native else 'Linux 7.0 compatibility path')
+    return 0 if ok else 1
+
+def pin_uninstall_runtime():
+    # A deferred job must run this fixed uninstaller, even when this command
+    # came from a newly extracted bundle rather than the installed release.
+    for name in FILES:
+        if not (SOURCE/name).is_file():raise Problem('Source bundle is incomplete: '+name)
+    if LINK.exists() and not (LINK.is_symlink() and LINK.resolve().is_relative_to(BASE)):
+        raise Problem('An unrelated file occupies '+str(LINK))
+    digest=source_digest(SOURCE)
+    release=BASE/'releases'/('uninstall-'+VERSION+'-'+digest[:12])
+    if not release.exists():
+        release.parent.mkdir(parents=True,exist_ok=True)
+        stage=Path(tempfile.mkdtemp(prefix='.uninstall-release-',dir=release.parent))
+        try:
+            for name in FILES:shutil.copyfile(SOURCE/name,stage/name)
+            os.chmod(stage/'linux-core-optimizer',0o755)
+            os.replace(stage,release)
+        finally:
+            if stage.exists():shutil.rmtree(stage)
+    elif source_digest(release)!=digest:
+        raise Problem('Installed uninstaller files do not match their source digest')
+    switch_current(release)
+    LINK.parent.mkdir(parents=True,exist_ok=True)
+    temporary=LINK.with_name(LINK.name+'.new')
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(BASE/'current/linux-core-optimizer')
+    os.replace(temporary,LINK)
+
+def uninstall(remove_packages=False):
+    root_required()
+    for path in (BASE,CACHE,RUN,kernels.STATE):
+        if path.is_symlink() or path.is_mount():raise Problem('Refusing to remove a linked or mounted installation directory: '+str(path))
+    if active_name()=='core_optimizer' and subprocess.run(['systemctl','is-active','--quiet',UNIT]).returncode:
+        raise Problem('Stop the separately managed scheduler before uninstalling')
+    subprocess.run(['systemctl','disable','--now',UNIT],check=False)
+    if active_name()=='core_optimizer':
+        raise Problem('Scheduler did not stop. Its files and kernel packages were retained')
+    SchedulerHandoff().release()
+    kernels.uninstall_hooks(sys.modules[__name__])
+    pin_uninstall_runtime()
+    pending=kernels.get_json(kernels.STATE/'uninstall.json')
+    remove_packages=remove_packages or pending.get('remove_packages',False)
+    if kernels.uninstall_kernels(sys.modules[__name__],remove_packages):return
+    packages=json.loads(read(BASE/'installed-packages.json','[]'))
+    if packages and remove_packages:
+        removable=kernels.uninstall_build_packages(sys.modules[__name__],packages)
+        pending=kernels.get_json(kernels.STATE/'uninstall.json')
+        kernels.guarded_remove(sys.modules[__name__],kernels.Repair(sys.modules[__name__]),removable,
+                               (platform.release(),),pending.get('fingerprints'))
+    elif packages:
+        print('Build packages installed by this tool were retained: '+', '.join(packages))
+    # Keep the command, inventories and boot fallback throughout every APT
+    # transaction. A failed transaction remains diagnosable and retryable.
+    with (kernels.frontend_lock(sys.modules[__name__]) if kernels.get_json(kernels.BOOT_STATE) else kernels.package_lock(sys.modules[__name__])):
+        kernels.finalize_uninstall(sys.modules[__name__])
+        if read(UNIT_FILE) and 'Description=Linux Core Optimizer CPU scheduler' in read(UNIT_FILE):UNIT_FILE.unlink()
+        if LINK.is_symlink() and LINK.resolve().is_relative_to(BASE):LINK.unlink()
+        systemctl('daemon-reload')
+        for path in (BASE,CACHE,RUN,kernels.STATE):
+            if path.is_symlink() or path.is_mount():raise Problem('Refusing to remove a linked or mounted installation directory: '+str(path))
+        for path in (CACHE,RUN,BASE,kernels.STATE):
+            if path.exists():shutil.rmtree(path)
+    print('Uninstalled. The built-in scheduler is active unless another scheduler was started separately.')
+
+def main():
+    if len(sys.argv)>1 and sys.argv[1]=='kernelstub-proxy':
+        root_required()
+        kernels.kernelstub_proxy(sys.modules[__name__],sys.argv[2:])
+        return 0
+    parser=argparse.ArgumentParser(description='Linux Core Optimizer '+VERSION+' — adaptive CPU locality and fair scheduling',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Commands:
+  install / update   Install dependencies, build for this kernel, enable at boot.
+  doctor             Read-only kernel, tool and topology compatibility checks.
+  verify             Check compatibility AND the live scheduler identity.
+  status --details   Live identity, boot state, kernel setup and scheduling counters.
+  topology           Detected physical cores, SMT, L1/L2/last-level cache sharing.
+  handoff-status     Identify the live scheduler loader and its service.
+  stop / start       Stop or start now. Keep the boot setting.
+  disable / enable   Stop or start and change the persistent boot setting.
+  repair             Prepare a matching kernel when scheduler support is needed.
+  uninstall          Prepare the official kernel. Remove repairs after verified login.
+
+Install from an extracted bundle:
+  sudo /usr/bin/python3 ./linux-core-optimizer install
+After installation:
+  linux-core-optimizer status --details
+  sudo linux-core-optimizer disable
+  sudo linux-core-optimizer enable
+  sudo linux-core-optimizer uninstall
+
+Kernel builds preserve vendor source and functional configuration. No automatic reboot.
+Secure Boot stays enabled. The installer checks kernel and driver signatures.
+Ordinary tasks use this scheduler. The kernel handles real-time and deadline tasks.
+Existing affinity, cpusets, task weights and cgroup CPU limits remain effective.
+No RAM-cache or GPU settings are changed. No uploads are performed.
+""")
+    parser.add_argument('--version',action='version',version=VERSION)
+    parser.add_argument('command',choices=['install','update','build','run','start','stop','enable','disable',
+        'status','topology','doctor','verify','uninstall','repair','kernel-work','kernel-notify','kernel-health',
+        'kernel-progress','desktop-watch','service-exit','handoff-status','uninstall-notify','uninstall-finish',
+        'boot-notify','boot-drivers','boot-drivers-apt'],metavar='COMMAND')
+    parser.add_argument('--details',action='store_true');parser.add_argument('--json',action='store_true')
+    parser.add_argument('--remove-added-packages',action='store_true')
+    parser.add_argument('--kernel',help='Installed kernel release to inspect or repair (default: running kernel)')
+    parser.add_argument('--jobs',type=int,metavar='N',help='Parallel kernel build jobs for install/update/repair. Default: 80%% of available logical CPUs (at least one)')
+    args=parser.parse_args()
+    if args.jobs is not None:
+        if args.jobs < 1:parser.error('--jobs must be a positive integer')
+        if args.command not in ('install','update','repair'):parser.error('--jobs applies to install, update or repair')
+    if args.command=='status':return status(args.details,args.json)
+    if args.command=='doctor':return doctor()
+    if args.command=='topology':print(json.dumps(current_topology(),indent=2));return 0
+    if args.command=='verify':
+        compatible=doctor(show_secure_boot=False)==0
+        active=status(True)==0
+        return 0 if compatible and active else 1
+    if args.command=='kernel-progress':kernels.progress();return 0
+    if args.command=='desktop-watch':kernels.desktop_watch();return 0
+    root_required()
+    if args.command=='boot-notify':kernels.boot_driver_notice(sys.modules[__name__]);return 0
+    if args.command in ('boot-drivers','boot-drivers-apt'):
+        kernels.refresh_boot_drivers(sys.modules[__name__],from_apt=args.command=='boot-drivers-apt');return 0
+    if args.command=='uninstall-notify':kernels.uninstall_notify(sys.modules[__name__]);return 0
+    if args.command=='uninstall-finish':kernels.uninstall_after_boot(sys.modules[__name__]);return 0
+    if args.command=='service-exit':
+        if os.environ.get('SERVICE_RESULT','success')!='success':
+            live=active_name()
+            message='Scheduler service failed. '+('Active kernel scheduler: '+live+'.' if live else 'Linux built-in scheduling is active.')+' Inspect: linux-core-optimizer status --details and journalctl -u linux-core-optimizer -b'
+            write_json(kernels.STATE/'service-failure.json',{'message':message,'time':time.time(),
+                        'boot_id':read('/proc/sys/kernel/random/boot_id')})
+            print(message,flush=True)
+        return 0
+    if args.command=='kernel-notify':
+        try:kernels.notify(sys.modules[__name__],args.kernel or platform.release())
+        except Exception as exc:print('Linux Core Optimizer update notice:',exc,file=sys.stderr)
+        return 0  # A scheduler hook must not break the distribution package transaction.
+    if args.command=='handoff-status':
+        SchedulerHandoff().diagnose();return 0
+    if args.command in ('start','enable','run'): require_no_pending_uninstall()
+    if args.command=='run':
+        environment_check()
+        if active_name()=='core_optimizer':raise Problem('Core Optimizer is already attached by another process')
+        if not tools_ready():raise Problem('Build tools are missing. Run install after restoring them')
+        RUN.mkdir(parents=True,exist_ok=True)
+        built=build()
+        SchedulerHandoff().claim()
+        if active_name():raise Problem('Another sched_ext scheduler is still attached: '+active_name())
+        atomic(RUN/'topology.json',(built/'topology.json').read_bytes())
+        os.execv(str(built/'engine'),[str(built/'engine'),'--run',str(built/'engine.bpf.o'),str(built/'topology.bin'),str(RUN/'status.json')])
+    # Stopping scheduling must remain immediate during a background kernel
+    # build. The repair transaction does not activate a scheduler or reboot.
+    if args.command in ('start','stop','disable'):
+        if args.command=='disable':
+            systemctl('disable','--now',UNIT)
+            if active_name()=='core_optimizer':raise Problem('Scheduler did not stop. Other scheduler services remain paused.')
+            SchedulerHandoff().release()
+        else: systemctl(args.command,UNIT)
+        return 0
+    if args.command=='uninstall':
+        # Finish/cancel managed jobs before taking their transaction lock.
+        subprocess.run(['systemctl','stop',kernels.JOB_UNIT,kernels.WATCH_UNIT,kernels.REMOVE_UNIT],check=False)
+
+    BASE.mkdir(parents=True,exist_ok=True)
+    with (BASE/'operation.lock').open('w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX if args.command in ('kernel-work','kernel-health') else fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if args.command in ('install','update'):install(build_jobs=args.jobs)
+        elif args.command=='uninstall':uninstall(args.remove_added_packages)
+        elif args.command=='repair':
+            if kernels.Repair(sys.modules[__name__]).repair(args.kernel, build_jobs=args.jobs) and UNIT_FILE.exists():systemctl('enable',UNIT)
+        elif args.command=='kernel-work':kernels.Repair(sys.modules[__name__]).check_updates()
+        elif args.command=='kernel-health':kernels.Repair(sys.modules[__name__]).health()
+        elif args.command=='build':environment_check();print(build())
+        elif args.command=='enable':
+            try:environment_check()
+            except BTFRepairNeeded:
+                kernels.Repair(sys.modules[__name__]).repair(platform.release())
+                systemctl('enable',UNIT)
+            else:systemctl('enable','--now',UNIT)
+        elif args.command=='disable':systemctl('disable','--now',UNIT)
+        else:systemctl(args.command,UNIT)
+    return 0
+
+if __name__=='__main__':
+    try:sys.exit(main())
+    except KeyboardInterrupt:print('Interrupted.',file=sys.stderr);sys.exit(130)
+    except (RuntimeError,OSError,ValueError,struct.error,subprocess.CalledProcessError,kernels.tarfile.TarError) as exc:
+        print('ERROR:',exc,file=sys.stderr);sys.exit(1)
